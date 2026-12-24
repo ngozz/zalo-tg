@@ -1,0 +1,136 @@
+name: Sync Upstream & Build Multi-Arch Docker Image
+
+# Keeps main exactly one commit ahead of upstream: upstream's history untouched, plus
+# one commit holding this workflows folder. main is force-pushed on every sync, so in a
+# local clone use: git fetch && git reset --hard origin/main
+
+on:
+  schedule:
+    # 01:17 AM UTC+7 every day. Off the hour, when GitHub delays scheduled runs less
+    - cron: '17 18 * * *'
+  workflow_dispatch: # Manual runs always rebuild the image
+
+permissions: {} # Each job asks for only what it needs
+
+concurrency:
+  group: sync-and-build
+
+env:
+  UPSTREAM_REPO: williamcachamwri/zalo-tg
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Push the synced branch
+      packages: read  # Look up existing images
+    outputs:
+      commit: ${{ steps.sync.outputs.commit }}
+      tag: ${{ steps.sync.outputs.tag }}
+      build: ${{ steps.image.outputs.build }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Sync with upstream
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags "https://github.com/${UPSTREAM_REPO}.git" main
+
+          old=$(git rev-parse HEAD)
+          new=$(git rev-parse FETCH_HEAD)
+
+          if [ "$(git rev-parse HEAD^)" = "$new" ] && [ "$(git rev-list --count "$new..HEAD")" = 1 ]; then
+            echo "Already one commit ahead of upstream."
+          else
+            # The upstream commit main was last built on, from our own commit message.
+            base=$(git log -1 --grep='^Upstream-Commit: ' --format='%(trailers:key=Upstream-Commit,valueonly)' HEAD)
+            base=${base:-$(git merge-base HEAD "$new")}
+
+            # Only the workflows folder survives a sync, so stop if anything else was changed.
+            if ! git diff --quiet "$base" HEAD -- . ':(exclude).github/workflows'; then
+              echo "::error::main has changes outside .github/workflows that a sync would erase:"
+              git diff --stat "$base" HEAD -- . ':(exclude).github/workflows'
+              exit 1
+            fi
+
+            # Upstream's workflows are replaced by ours: the built-in token may not change workflow files.
+            git checkout --quiet --detach "$new"
+            git rm -r --quiet --ignore-unmatch .github/workflows
+            git checkout "$old" -- .github/workflows
+            git commit --quiet -m "ci: sync upstream and build image" -m "Upstream-Commit: $new"
+            git push --force-with-lease="main:$old" origin HEAD:main
+          fi
+
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=upstream-${new:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Looks at the images rather than for new commits, so a failed build is retried next run.
+      - name: Check whether latest is already this version
+        id: image
+        env:
+          TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          wanted=$(docker manifest inspect "$IMAGE:$TAG" || true)
+          latest=$(docker manifest inspect "$IMAGE:latest" || true)
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] && [ -n "$wanted" ] && [ "$wanted" = "$latest" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-push:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write # Push the image
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Multi-Arch Docker Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ needs.sync.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
